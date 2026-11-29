@@ -1,4 +1,4 @@
-import React, {useId, useRef, useState} from 'react';
+import React, {useEffect, useId, useRef, useState} from 'react';
 import {CheckCircle2, FileText, Trash2, Upload} from 'lucide-react';
 import {Alert, Badge, Button, IconButton} from '../../../components/ui';
 import {cn} from '../../../lib/cn';
@@ -22,6 +22,10 @@ interface FileDropzoneProps {
   validationRule: FileValidationRule;
   disabled?: boolean;
   initialErrors?: FileValidationError[];
+  controlledFiles?: ManagedFileItem[];
+  hideQueue?: boolean;
+  isLiveTool?: boolean;
+  selectButtonRef?: React.Ref<HTMLButtonElement>;
   onFilesChange?: (files: ManagedFileItem[]) => void;
 }
 
@@ -30,15 +34,30 @@ export function FileDropzone({
   validationRule,
   disabled = false,
   initialErrors = [],
+  controlledFiles,
+  hideQueue = false,
+  isLiveTool = false,
+  selectButtonRef,
   onFilesChange,
 }: FileDropzoneProps) {
   const {t} = useTranslation();
   const inputId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const errorAlertRef = useRef<HTMLDivElement>(null);
+  const shouldFocusErrorRef = useRef(false);
 
-  const [files, setFiles] = useState<ManagedFileItem[]>([]);
+  const [internalFiles, setInternalFiles] = useState<ManagedFileItem[]>([]);
   const [errors, setErrors] = useState<FileValidationError[]>(initialErrors);
   const [isDragging, setIsDragging] = useState(false);
+
+  useEffect(() => {
+    if (errors.length > 0 && shouldFocusErrorRef.current) {
+      shouldFocusErrorRef.current = false;
+      errorAlertRef.current?.focus();
+    }
+  }, [errors]);
+
+  const files = controlledFiles ?? internalFiles;
 
   const visualState: DropzoneVisualState = disabled
     ? 'disabled'
@@ -55,17 +74,28 @@ export function FileDropzone({
     ...validationRule.allowedMimeTypes,
   ].join(',');
 
+  const updateFiles = (nextFiles: ManagedFileItem[]) => {
+    if (controlledFiles === undefined) {
+      setInternalFiles(nextFiles);
+    }
+    onFilesChange?.(nextFiles);
+  };
+
   const handleIncomingFiles = (incoming: FileList | null) => {
     if (disabled || !incoming || incoming.length === 0) {
       return;
     }
 
-    const result = validateSelectedFiles(incoming, validationRule, files);
-    const updatedFiles = [...files, ...result.acceptedFiles];
+    // For single-file live tools, replace the current selection seamlessly when user picks a new file
+    const baseFiles =
+      !validationRule.allowMultiple && isLiveTool ? [] : files;
 
-    setFiles(updatedFiles);
+    const result = validateSelectedFiles(incoming, validationRule, baseFiles);
+    const updatedFiles = [...baseFiles, ...result.acceptedFiles];
+
+    shouldFocusErrorRef.current = result.errors.length > 0;
     setErrors(result.errors);
-    onFilesChange?.(updatedFiles);
+    updateFiles(updatedFiles);
   };
 
   const handleFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -98,15 +128,13 @@ export function FileDropzone({
 
   const handleRemoveFile = (fileId: string) => {
     const updated = files.filter((item) => item.id !== fileId);
-    setFiles(updated);
     setErrors([]);
-    onFilesChange?.(updated);
+    updateFiles(updated);
   };
 
   const handleClearAll = () => {
-    setFiles([]);
     setErrors([]);
-    onFilesChange?.([]);
+    updateFiles([]);
   };
 
   const openFilePicker = () => {
@@ -114,6 +142,13 @@ export function FileDropzone({
       fileInputRef.current?.click();
     }
   };
+
+  const headingText = isLiveTool
+    ? t.fileManager.liveDropzoneTitle
+    : t.fileManager.dropzoneTitle;
+  const subtitleText = isLiveTool
+    ? t.fileManager.liveDropzoneSubtitle
+    : t.fileManager.dropzoneSubtitle;
 
   return (
     <div className="space-y-4" data-dropzone-state={visualState}>
@@ -162,14 +197,15 @@ export function FileDropzone({
         </div>
 
         <h2 className="mt-4 text-lg font-semibold text-slate-900">
-          {t.fileManager.dropzoneTitle}
+          {headingText}
         </h2>
         <p className="mx-auto mt-1.5 max-w-lg text-sm text-slate-600">
-          {t.fileManager.dropzoneSubtitle}
+          {subtitleText}
         </p>
 
         <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
           <Button
+            ref={selectButtonRef}
             variant="primary"
             disabled={disabled}
             onClick={openFilePicker}
@@ -214,20 +250,26 @@ export function FileDropzone({
       </div>
 
       {errors.length > 0 && (
-        <Alert
-          variant="danger"
-          title="File validation error"
-          onDismiss={() => setErrors([])}
+        <div
+          ref={errorAlertRef}
+          tabIndex={-1}
+          className="rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
         >
-          <ul className="list-disc space-y-1 ps-4">
-            {errors.map((err, idx) => (
-              <li key={`${err.code}-${idx}`}>{err.message}</li>
-            ))}
-          </ul>
-        </Alert>
+          <Alert
+            variant="danger"
+            title="File validation error"
+            onDismiss={() => setErrors([])}
+          >
+            <ul className="list-disc space-y-1 ps-4">
+              {errors.map((err, idx) => (
+                <li key={`${err.code}-${idx}`}>{err.message}</li>
+              ))}
+            </ul>
+          </Alert>
+        </div>
       )}
 
-      {files.length > 0 && (
+      {!hideQueue && files.length > 0 && (
         <div className="rounded-xl border border-slate-200 bg-white">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 sm:px-5">
             <h3 className="text-sm font-semibold text-slate-900">

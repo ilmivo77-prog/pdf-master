@@ -14,9 +14,13 @@ export type ProcessingErrorCode =
   | 'CORRUPT_PDF'
   | 'FILE_TOO_LARGE'
   | 'TOO_MANY_FILES'
+  | 'TOO_MANY_OUTPUTS'
+  | 'NO_PAGES_REMAINING'
+  | 'INVALID_OPTIONS'
   | 'OUT_OF_MEMORY'
   | 'WORKER_CRASHED'
   | 'CANCELLED'
+  | 'FEATURE_UNSUPPORTED'
   | 'ENGINE_NOT_FOUND'
   | 'NOT_IMPLEMENTED'
   | 'UNKNOWN';
@@ -28,9 +32,13 @@ export type ProcessingErrorMessageKey =
   | 'corruptPdf'
   | 'fileTooLarge'
   | 'tooManyFiles'
+  | 'tooManyOutputs'
+  | 'noPagesRemaining'
+  | 'invalidOptions'
   | 'outOfMemory'
   | 'workerCrashed'
   | 'cancelled'
+  | 'featureUnsupported'
   | 'engineNotFound'
   | 'notImplemented'
   | 'unknown';
@@ -67,10 +75,20 @@ export interface ProcessingStats {
   pageCount?: number;
   isEncrypted?: boolean;
   metadata?: PdfInspectionMetadata;
+  interactiveFeaturesDetected?: boolean;
+  compressionMode?: 'structure' | 'images' | 'pages-as-images';
+  notSmaller?: boolean;
+  strippedMetadata?: boolean;
+  recompressedImagesCount?: number;
+  skippedImagesCount?: number;
+  rasterizedTextRemoved?: boolean;
 }
 
 export interface ProcessingResult {
   outputs: OutputFile[];
+  /** Optional ZIP archive produced when an operation creates multiple PDF outputs. */
+  archive?: OutputFile;
+  notSmaller?: boolean;
   warnings: string[];
   stats: ProcessingStats;
 }
