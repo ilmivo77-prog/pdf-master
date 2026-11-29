@@ -35,6 +35,7 @@ import {
   searchTools,
 } from '../config/toolsRegistry';
 import {ErrorPanel} from '../features/pdf/components/ErrorPanel';
+import {FileDropzone} from '../features/pdf/components/FileDropzone';
 import {ProcessingPanel} from '../features/pdf/components/ProcessingPanel';
 import {ResultPanel} from '../features/pdf/components/ResultPanel';
 import {ToolWorkspace} from '../features/pdf/components/ToolWorkspace';
@@ -45,6 +46,7 @@ import {
   createProcessingJob,
   jobReducer,
   mapPdfLibError,
+  type PdfEngine,
   type ProcessingErrorCode,
 } from '../features/pdf/engine';
 import {getToolRichContent} from '../config/toolPageContent';
@@ -73,6 +75,7 @@ import {
   OrganizeGridSection,
   OrganizerWorkspace,
 } from '../features/pdf/organize/OrganizerWorkspace';
+import {selectNextThumbnailPage} from '../features/pdf/organize/thumbnailScheduler';
 import {pdfProcessingService} from '../features/pdf/services/PdfProcessingService';
 import {
   chunkPagesBySize,
@@ -105,6 +108,7 @@ import {
   sanitizeFileName,
   sniffFileSignature,
   validateSelectedFiles,
+  validateSelectedFilesWithPdfSignature,
 } from '../services/file/fileValidation';
 import {LocaleProvider} from '../services/localization/i18nService';
 import {
@@ -113,6 +117,7 @@ import {
   generateSitemapEntries,
   resolveBaseOrigin,
 } from '../services/seo/seoService';
+import {buildFaqPageStructuredData} from '../services/seo/structuredData';
 
 const BANNED_CLAIMS = [
   'million',
@@ -162,6 +167,41 @@ function assertNoBannedPhrases(sourceLabel: string, text: string) {
       `${sourceLabel} must not contain banned phrase "${phrase}"`
     );
   }
+}
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/gi, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ');
+}
+
+function visibleTextFromHtml(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractSeoTitle(html: string): string {
+  const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return match ? decodeHtmlEntities(match[1]).trim() : '';
+}
+
+function extractMetaDescription(html: string): string {
+  const match =
+    html.match(/<meta[^>]+name="description"[^>]+content="([^"]*)"[^>]*>/i) ??
+    html.match(/<meta[^>]+content="([^"]*)"[^>]+name="description"[^>]*>/i);
+  return match ? decodeHtmlEntities(match[1]).trim() : '';
 }
 
 async function createMarkedPdf(
@@ -844,6 +884,148 @@ async function run() {
     assert.deepEqual(
       buildOrganizeOperations(st).map((o) => o.sourcePageIndex),
       [3, 2, 1, 0]
+    );
+  }
+
+  // 11g2b. ORGANIZE thumbnail scheduler pure unit tests (3, 10, 60, 500 pages)
+  {
+    const pageSet = (...pages: number[]) => new Set<number>(pages);
+    const rangeSet = (start: number, end: number) => {
+      const result = new Set<number>();
+      for (let page = start; page <= end; page += 1) {
+        result.add(page);
+      }
+      return result;
+    };
+    const capsFor = (
+      pageCount: number,
+      overrides: {
+        lazyPageThreshold?: number;
+        hardPageCap?: number;
+        maxConcurrentRenders?: number;
+      } = {}
+    ) => ({
+      pageCount,
+      lazyPageThreshold: PROCESSING_LIMITS.organizeThumbnailLazyThreshold,
+      hardPageCap: PROCESSING_LIMITS.organizeThumbnailHardCap,
+      maxConcurrentRenders: 1,
+      ...overrides,
+    });
+
+    // 3 pages: all cards are visible and no render is cached or in flight.
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 3),
+        cachedPages: pageSet(),
+        inFlightPages: pageSet(),
+        caps: capsFor(3),
+      }),
+      1
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 3),
+        cachedPages: pageSet(),
+        inFlightPages: pageSet(1),
+        caps: capsFor(3, {maxConcurrentRenders: 2}),
+      }),
+      2
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 3),
+        cachedPages: pageSet(1, 2),
+        inFlightPages: pageSet(),
+        caps: capsFor(3),
+      }),
+      3
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 3),
+        cachedPages: rangeSet(1, 3),
+        inFlightPages: pageSet(),
+        caps: capsFor(3),
+      }),
+      null
+    );
+
+    // 10 pages: cached and in-flight pages are skipped; the concurrent cap is honored.
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 10),
+        cachedPages: pageSet(1, 2),
+        inFlightPages: pageSet(3),
+        caps: capsFor(10, {maxConcurrentRenders: 2}),
+      }),
+      4
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 10),
+        cachedPages: pageSet(1, 2),
+        inFlightPages: pageSet(3),
+        caps: capsFor(10, {maxConcurrentRenders: 1}),
+      }),
+      null
+    );
+
+    // 60 pages: only observer-visible pages are candidates.
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(40, 45),
+        cachedPages: pageSet(40, 41),
+        inFlightPages: pageSet(42),
+        caps: capsFor(60, {maxConcurrentRenders: 3}),
+      }),
+      43
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(40, 45),
+        cachedPages: rangeSet(40, 45),
+        inFlightPages: pageSet(),
+        caps: capsFor(60),
+      }),
+      null
+    );
+
+    // 500 pages: large-document mode keeps a single live render and respects the hard cap.
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(251, 260),
+        cachedPages: rangeSet(251, 255),
+        inFlightPages: pageSet(),
+        caps: capsFor(500, {maxConcurrentRenders: 4}),
+      }),
+      256
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(251, 260),
+        cachedPages: rangeSet(251, 255),
+        inFlightPages: pageSet(256),
+        caps: capsFor(500, {maxConcurrentRenders: 4}),
+      }),
+      null
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: pageSet(),
+        cachedPages: pageSet(),
+        inFlightPages: pageSet(),
+        caps: capsFor(500),
+      }),
+      null
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 1200),
+        cachedPages: pageSet(),
+        inFlightPages: pageSet(),
+        caps: capsFor(1200),
+      }),
+      null
     );
   }
 
@@ -2007,17 +2189,41 @@ async function run() {
       )
     );
     assertNoBannedPhrases('SSR output (OrganizeGridSection load-failed)', libFailedHtml);
+
+    const previewFailedHtml = renderToStaticMarkup(
+      <LocaleProvider>
+        <OrganizeGridSection
+          state={createInitialOrganizeState(1)}
+          thumbnails={{1: {status: 'error'}}}
+          noticeMode="none"
+          isLibraryLoading={false}
+          isRunning={false}
+          onDispatch={() => {}}
+          onRun={() => {}}
+        />
+      </LocaleProvider>
+    );
+    assert.ok(
+      previewFailedHtml.includes(
+        EN_COMMON_DICTIONARY.workspace.organize.previewUnavailableLabel
+      )
+    );
+    assert.ok(
+      previewFailedHtml.includes('Page 1: Preview unavailable'),
+      'failed thumbnail placeholder needs an accessible page-specific label'
+    );
+    assert.ok(previewFailedHtml.includes('role="status"'));
+    assertNoBannedPhrases('SSR output (OrganizeGridSection preview-failed)', previewFailedHtml);
   }
+
+  const availableTools = getAllTools().filter((tool) => tool.status === 'available');
+  const availableToolSlugs = availableTools.map((tool) => tool.slug);
 
   const pageSnapshots: Array<{name: string; html: string}> = [
     {name: 'HomePage', html: homeMarkup},
     {name: 'ToolsPage', html: renderPage(<ToolsPage />, '/tools')},
     ...[
-      'merge-pdf',
-      'split-pdf',
-      'extract-pages',
-      'remove-pages',
-      'organize-pdf',
+      ...availableToolSlugs,
       'compress-pdf',
       'protect-pdf',
       'unlock-pdf',
@@ -2048,32 +2254,86 @@ async function run() {
     assertNoBannedPhrases(`SSR output (${snapshot.name})`, snapshot.html);
   }
 
-  // Verify live tool pages include non-thin documentation sections, visual advice limitation,
-  // and no Coming soon notice, while planned tool pages (including Security) stay clearly labeled Planned/Coming soon.
-  for (const liveSlug of [
-    'merge-pdf',
-    'split-pdf',
-    'extract-pages',
-    'remove-pages',
-    'organize-pdf',
-  ]) {
-    const rich = getToolRichContent(liveSlug);
+  // Registry-wide SSR contract for EVERY available tool: one H1, full rich
+  // sections, >=3 accordion questions, unique SEO metadata, and >=1500 visible chars.
+  const renderedTitles: string[] = [];
+  const renderedDescriptions: string[] = [];
+  for (const tool of availableTools) {
+    const rich = getToolRichContent(tool.id);
+    assert.ok(rich, `${tool.slug} must define rich tool content`);
     assert.ok(
-      rich?.limitations.includes(EN_COMMON_DICTIONARY.processing.visualVerificationAdvice),
-      `${liveSlug} rich limitations missing visualVerificationAdvice`
+      rich.limitations.includes(EN_COMMON_DICTIONARY.processing.visualVerificationAdvice),
+      `${tool.slug} rich limitations missing visualVerificationAdvice`
     );
+    assert.ok(rich.faqs.length >= 3, `${tool.slug} must define at least 3 FAQs`);
+
+    const faqStructuredData = buildFaqPageStructuredData(rich.faqs);
+    assert.ok(faqStructuredData, `${tool.slug} must generate FAQPage JSON-LD`);
+    const faqQuestions = faqStructuredData.mainEntity as Array<{
+      name: string;
+      acceptedAnswer: {text: string};
+    }>;
+    assert.deepEqual(
+      faqQuestions.map((question) => question.name),
+      rich.faqs.map((faq) => faq.title),
+      `${tool.slug} FAQPage questions must come from the rendered accordion data`
+    );
+
     const snapshot = pageSnapshots.find(
-      (s) => s.name === `ToolLandingPage(${liveSlug})`
+      (s) => s.name === `ToolLandingPage(${tool.slug})`
     )!;
+    const html = snapshot.html;
     assert.equal(
-      snapshot.html.includes(EN_COMMON_DICTIONARY.toolLanding.foundationNoticeTitle),
-      false,
-      `${liveSlug} should not render planned notice`
+      (html.match(/<h1\b/gi) ?? []).length,
+      1,
+      `${tool.slug} must render exactly one H1`
     );
-    assert.ok(snapshot.html.includes('Browser Limits'));
-    assert.ok(snapshot.html.includes('25.0 MB'));
-    assert.ok(snapshot.html.includes(EN_COMMON_DICTIONARY.processing.visualVerificationAdvice));
+    assert.equal(
+      html.includes(EN_COMMON_DICTIONARY.toolLanding.foundationNoticeTitle),
+      false,
+      `${tool.slug} should not render planned notice`
+    );
+    assert.ok(html.includes('About ' + tool.name), `${tool.slug} missing overview section`);
+    assert.ok(html.includes('How to use ' + tool.name), `${tool.slug} missing steps section`);
+    assert.ok(html.includes('Browser Limits'), `${tool.slug} missing limitations section`);
+    assert.ok(html.includes('25.0 MB'), `${tool.slug} missing dynamic limit text`);
+    assert.ok(
+      html.includes(EN_COMMON_DICTIONARY.processing.visualVerificationAdvice),
+      `${tool.slug} missing visual advice limitation`
+    );
+
+    const faqButtonCount = (html.match(/<button[^>]*aria-expanded=/gi) ?? []).length;
+    assert.ok(
+      faqButtonCount >= 3,
+      `${tool.slug} rendered only ${faqButtonCount} FAQ questions`
+    );
+    for (const faq of rich.faqs) {
+      assert.ok(html.includes(faq.title), `${tool.slug} missing FAQ title "${faq.title}"`);
+    }
+
+    const visibleTextLength = visibleTextFromHtml(html).length;
+    assert.ok(
+      visibleTextLength >= 1500,
+      `${tool.slug} visible SSR text was only ${visibleTextLength} characters`
+    );
+
+    const title = extractSeoTitle(html);
+    const description = extractMetaDescription(html);
+    assert.equal(title, tool.seoTitle, `${tool.slug} title mismatch`);
+    assert.equal(description, tool.seoDescription, `${tool.slug} meta description mismatch`);
+    renderedTitles.push(title);
+    renderedDescriptions.push(description);
   }
+  assert.equal(
+    new Set(renderedTitles).size,
+    renderedTitles.length,
+    'available tool titles must be unique'
+  );
+  assert.equal(
+    new Set(renderedDescriptions).size,
+    renderedDescriptions.length,
+    'available tool meta descriptions must be unique'
+  );
   for (const plannedSlug of ['compress-pdf', 'protect-pdf', 'unlock-pdf']) {
     const plannedSnapshot = pageSnapshots.find(
       (s) => s.name === `ToolLandingPage(${plannedSlug})`
@@ -2111,6 +2371,92 @@ async function run() {
   });
   assert.equal(validation.acceptedFiles.length, 1);
   assert.equal(validation.errors[0].code, 'INVALID_EXTENSION');
+
+  // 15b. Queue-time rejection for test.txt and fake.pdf across all five tools.
+  {
+    const invalidTextBytes = new TextEncoder().encode('This is not a PDF.');
+    const expectedExtensionMessage =
+      '"test.txt" has an unsupported file extension. Allowed: .pdf.';
+    const expectedHeaderMessage = EN_COMMON_DICTIONARY.processingErrors.notAPdf;
+    const enginesByToolId: Record<string, PdfEngine> = {
+      'merge-pdf': pdfMergeEngine,
+      'split-pdf': pdfSplitEngine,
+      'extract-pages': pdfExtractEngine,
+      'remove-pages': pdfRemoveEngine,
+      'organize-pdf': pdfOrganizeEngine,
+    };
+
+    for (const tool of availableTools) {
+      const rule = {
+        allowedExtensions: tool.supportedInputFormats,
+        allowedMimeTypes: tool.supportedInputMimeTypes,
+        maxFileSizeBytes: tool.maxFileSizeBytes,
+        maxFilesCount: tool.maxFilesCount,
+        allowMultiple: tool.allowMultipleFiles,
+      };
+      const textFile = new File([invalidTextBytes], 'test.txt', {type: 'text/plain'});
+      const fakePdf = new File([invalidTextBytes], 'fake.pdf', {
+        type: 'application/pdf',
+      });
+
+      const textResult = await validateSelectedFilesWithPdfSignature(
+        [textFile],
+        rule
+      );
+      assert.equal(textResult.acceptedFiles.length, 0, `${tool.slug} accepted test.txt`);
+      assert.equal(textResult.errors[0]?.code, 'INVALID_EXTENSION');
+      assert.equal(textResult.errors[0]?.message, expectedExtensionMessage);
+
+      const fakeResult = await validateSelectedFilesWithPdfSignature(
+        [fakePdf],
+        rule
+      );
+      assert.equal(fakeResult.acceptedFiles.length, 0, `${tool.slug} accepted fake.pdf`);
+      assert.equal(fakeResult.errors[0]?.code, 'NOT_A_PDF');
+      assert.equal(fakeResult.errors[0]?.message, expectedHeaderMessage);
+
+      assert.equal(await sniffFileSignature(textFile), 'unknown');
+      assert.equal(await sniffFileSignature(fakePdf), 'unknown');
+
+      const makeEngineInput = (name: string) => ({
+        name,
+        mimeType: 'application/pdf',
+        size: invalidTextBytes.byteLength,
+        bytes: invalidTextBytes.slice().buffer as ArrayBuffer,
+      });
+      const firstInput = makeEngineInput('fake.pdf');
+      const engineInputs =
+        tool.id === 'merge-pdf'
+          ? [firstInput, makeEngineInput('fake-2.pdf')]
+          : [firstInput];
+      const engineOptions: Record<string, unknown> =
+        tool.id === 'organize-pdf'
+          ? {operations: [{sourcePageIndex: 0, rotationDelta: 0}]}
+          : {};
+
+      await assert.rejects(
+        () =>
+          enginesByToolId[tool.id].run(
+            engineInputs,
+            engineOptions,
+            {onProgress: () => {}, signal: new AbortController().signal}
+          ),
+        (err: {code?: string; messageKey?: string; developerDetail?: string}) =>
+          err.code === 'NOT_A_PDF' &&
+          err.messageKey === 'notAPdf' &&
+          String(err.developerDetail).includes('[reason:header]'),
+        `${tool.slug} engine accepted the invalid bytes`
+      );
+
+      const dropzoneHtml = renderToStaticMarkup(
+        <LocaleProvider>
+          <FileDropzone toolName={tool.name} validationRule={rule} />
+        </LocaleProvider>
+      );
+      assert.ok(dropzoneHtml.includes('accept=".pdf,application/pdf"'));
+      assert.ok(dropzoneHtml.includes('.PDF'));
+    }
+  }
 
   // 16. FIX 4: SSR structural check for >= 44px touch-target utility classes
   const touchTargetHtml = renderToStaticMarkup(

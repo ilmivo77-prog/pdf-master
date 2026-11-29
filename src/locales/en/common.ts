@@ -290,6 +290,7 @@ export const EN_COMMON_DICTIONARY: TranslationDictionary = {
       libraryFailedNotice:
         'Thumbnail preview rendering is unavailable in this browser session, so page cards show page numbers only. You can still reorder, rotate, and remove pages.',
       thumbnailsLoadingNotice: 'Loading page thumbnail renderer...',
+      previewUnavailableLabel: 'Preview unavailable',
       pageLabel: 'Page',
       removedBadge: 'Removed',
       selectPageLabel: 'Select page',

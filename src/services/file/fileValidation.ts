@@ -5,6 +5,7 @@ import type {
   ManagedFileItem,
   SafeFileMetadata,
 } from '../../types/file';
+import {EN_COMMON_DICTIONARY} from '../../locales/en/common';
 
 const CONTROL_CHARS_REGEX = /[\u0000-\u001F\u007F]/g;
 const PATH_SEPARATORS_REGEX = /[/\\]+/g;
@@ -267,6 +268,55 @@ export function validateSelectedFiles(
       status: 'ready',
     });
     projectedCount += 1;
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    acceptedFiles,
+  };
+}
+
+/**
+ * Queue-time gate for PDF tools: metadata validation plus a lazy leading-byte
+ * check. Only the first 1032 bytes are read, so file contents are never logged
+ * or fully loaded while the selection is still being validated.
+ */
+export async function validateSelectedFilesWithPdfSignature(
+  incomingFiles: FileList | File[],
+  rules: FileValidationRule,
+  existingFiles: ManagedFileItem[] = []
+): Promise<FileValidationResult> {
+  const result = validateSelectedFiles(incomingFiles, rules, existingFiles);
+  const requiresPdfSignature = rules.allowedExtensions.some(
+    (ext) => ext.toLowerCase().replace(/^\./, '') === 'pdf'
+  );
+  if (!requiresPdfSignature || result.acceptedFiles.length === 0) {
+    return result;
+  }
+
+  const errors: FileValidationError[] = [...result.errors];
+  const acceptedFiles: ManagedFileItem[] = [];
+
+  for (const item of result.acceptedFiles) {
+    let kind: MagicByteFileKind = 'unknown';
+    try {
+      kind = await sniffFileSignature(item.file);
+    } catch {
+      // An unreadable leading slice is treated the same as a missing header.
+      kind = 'unknown';
+    }
+
+    if (kind !== 'pdf') {
+      errors.push({
+        code: 'NOT_A_PDF',
+        fileName: item.metadata.sanitizedName,
+        message: EN_COMMON_DICTIONARY.processingErrors.notAPdf,
+      });
+      continue;
+    }
+
+    acceptedFiles.push(item);
   }
 
   return {

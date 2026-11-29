@@ -236,6 +236,7 @@ export interface TranslationDictionary {
       hardCapNotice: string;
       libraryFailedNotice: string;
       thumbnailsLoadingNotice: string;
+      previewUnavailableLabel: string;
       pageLabel: string;
       removedBadge: string;
       selectPageLabel: string;

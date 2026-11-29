@@ -1,5 +1,6 @@
-import React from 'react';
+import React, {useCallback} from 'react';
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   FileText,
@@ -64,12 +65,16 @@ export function OrganizePageCard({
   const canMoveEarlier = !disabled && positionIndex > 0;
   const canMoveLater = !disabled && positionIndex < totalItems - 1;
   const canDrag = !disabled && !item.deleted && Boolean(onDragStart);
+  const registerRef = useCallback(
+    (el: HTMLElement | null) => {
+      onRegisterElement?.(item.originalPageNumber, el);
+    },
+    [item.originalPageNumber, onRegisterElement]
+  );
 
   return (
     <li
-      ref={(el) => {
-        onRegisterElement?.(item.originalPageNumber, el);
-      }}
+      ref={registerRef}
       draggable={canDrag}
       onDragStart={
         onDragStart ? (event) => onDragStart(positionIndex, event) : undefined
@@ -117,7 +122,7 @@ export function OrganizePageCard({
       </div>
 
       <div
-        role="img"
+        role="group"
         aria-label={`${org.pageLabel} ${item.originalPageNumber} preview`}
         className="relative flex aspect-[3/4] w-full items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-100 p-2"
       >
@@ -131,6 +136,21 @@ export function OrganizePageCard({
               ROTATION_CLASS[item.rotationDelta]
             )}
           />
+        ) : thumbnail?.status === 'error' ? (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-label={`${org.pageLabel} ${item.originalPageNumber}: ${org.previewUnavailableLabel}`}
+            className="flex flex-col items-center justify-center gap-2 text-center text-slate-600"
+          >
+            <AlertTriangle className="h-8 w-8 text-amber-600" aria-hidden="true" />
+            <span className="text-xs font-semibold text-slate-800">
+              {org.previewUnavailableLabel}
+            </span>
+            <span className="font-mono text-xs tabular-nums text-slate-600">
+              {org.pageLabel} {item.originalPageNumber}
+            </span>
+          </div>
         ) : (
           <div className="flex flex-col items-center justify-center gap-2 text-center text-slate-500">
             {thumbnail?.status === 'loading' ? (

@@ -13,7 +13,8 @@ export type FileValidationErrorCode =
   | 'EMPTY_FILE'
   | 'TOO_MANY_FILES'
   | 'DUPLICATE_FILE'
-  | 'UNSAFE_FILENAME';
+  | 'UNSAFE_FILENAME'
+  | 'NOT_A_PDF';
 
 export interface FileValidationRule {
   allowedExtensions: string[];

@@ -13,6 +13,7 @@ import {
 import {FileDropzone} from '../features/pdf/components/FileDropzone';
 import {formatBytes} from '../services/file/fileValidation';
 import {buildCanonicalUrl} from '../services/seo/seoService';
+import {buildFaqPageStructuredData} from '../services/seo/structuredData';
 import type {FileValidationRule} from '../types/file';
 import {NotFoundPage} from './NotFoundPage';
 
@@ -102,19 +103,11 @@ export function ToolLandingPage() {
     },
   ];
 
-  if (!isPlanned && faqItems.length > 0) {
-    structuredData.push({
-      '@context': 'https://schema.org',
-      '@type': 'FAQPage',
-      mainEntity: faqItems.map((item) => ({
-        '@type': 'Question',
-        name: item.title,
-        acceptedAnswer: {
-          '@type': 'Answer',
-          text: typeof item.content === 'string' ? item.content : '',
-        },
-      })),
-    });
+  if (!isPlanned) {
+    const faqStructuredData = buildFaqPageStructuredData(faqItems);
+    if (faqStructuredData) {
+      structuredData.push(faqStructuredData);
+    }
   }
 
   return (
