@@ -192,6 +192,7 @@ export async function rasterizePdfPages({
           jpegBytes: new Uint8Array(jpegBuffer),
           widthPt,
           heightPt,
+          downscaledByPixelCap: areaClamp < 1,
         });
       } finally {
         activeRenderTask?.cancel();

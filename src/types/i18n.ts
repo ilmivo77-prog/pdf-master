@@ -289,6 +289,8 @@ export interface TranslationDictionary {
     noOutputsNotice: string;
     interactiveFeaturesNote: string;
     visualVerificationAdvice: string;
+    compressImagesLeftUnchangedNotice: string;
+    compressMode3PixelCapNotice: string;
   };
   processingErrors: {
     invalidFile: string;

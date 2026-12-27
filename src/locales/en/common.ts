@@ -346,6 +346,10 @@ export const EN_COMMON_DICTIONARY: TranslationDictionary = {
       'Some interactive features such as bookmarks or form fields may not be preserved.',
     visualVerificationAdvice:
       'Open the downloaded file in your PDF viewer to confirm it looks right before using it. PDF Master does not inspect the visual content of your pages.',
+    compressImagesLeftUnchangedNotice:
+      '{count} images were left unchanged to keep them looking exactly as before. Some carry rotation details or use formats that cannot be resized without changing how they look.',
+    compressMode3PixelCapNotice:
+      'Some pages were rendered at a lower resolution than requested to stay within the per-page browser memory limit.',
   },
   processingErrors: {
     invalidFile:
