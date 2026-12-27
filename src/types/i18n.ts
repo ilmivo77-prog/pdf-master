@@ -236,6 +236,7 @@ export interface TranslationDictionary {
       hardCapNotice: string;
       libraryFailedNotice: string;
       thumbnailsLoadingNotice: string;
+      previewUnavailableLabel: string;
       pageLabel: string;
       removedBadge: string;
       selectPageLabel: string;
@@ -288,6 +289,8 @@ export interface TranslationDictionary {
     noOutputsNotice: string;
     interactiveFeaturesNote: string;
     visualVerificationAdvice: string;
+    compressImagesLeftUnchangedNotice: string;
+    compressMode3PixelCapNotice: string;
   };
   processingErrors: {
     invalidFile: string;

@@ -9,6 +9,7 @@ import {
   type ThumbnailScrollDirection,
   planThumbnailCacheStep,
 } from './thumbnailCacheScheduler';
+import {selectNextThumbnailPage} from './thumbnailScheduler';
 
 export interface ThumbnailEntry {
   status: 'idle' | 'loading' | 'ready' | 'error';
@@ -360,7 +361,34 @@ export function usePdfThumbnails({
 
       applyEvictions(decision.pagesToEvict, generation);
 
-      for (const nextPage of decision.nextPagesToRender) {
+      // The cache planner supplies priority order and eviction; the pure
+      // thumbnailScheduler gates each candidate against the lazy/hard caps and
+      // concurrent render ceiling (1 render at a time for large documents).
+      const cachedPages = new Set<number>([
+        ...getCachedSizeMap().keys(),
+        ...failedPagesRef.current,
+      ]);
+      const inFlightPages = new Set(inFlightRef.current.keys());
+      const caps = {
+        pageCount: pageCountRef.current,
+        lazyPageThreshold: PROCESSING_LIMITS.organizeThumbnailLazyThreshold,
+        hardPageCap: PROCESSING_LIMITS.organizeThumbnailHardCap,
+        maxConcurrentRenders:
+          pageCountRef.current > PROCESSING_LIMITS.organizeThumbnailLazyThreshold
+            ? 1
+            : PROCESSING_LIMITS.organizeThumbnailMaxConcurrent,
+      };
+      for (const candidatePage of decision.nextPagesToRender) {
+        const nextPage = selectNextThumbnailPage({
+          visiblePages: new Set([candidatePage]),
+          cachedPages,
+          inFlightPages,
+          caps,
+        });
+        if (nextPage === null) {
+          break;
+        }
+        inFlightPages.add(nextPage);
         void renderSinglePage(nextPage, generation);
       }
     },
@@ -382,7 +410,8 @@ export function usePdfThumbnails({
         observerRef.current?.unobserve(prevEl);
         pageByElementRef.current.delete(prevEl);
         elementByPageRef.current.delete(pageNumber);
-        visiblePagesRef.current.delete(pageNumber);
+        // Keep the page marked visible while React swaps refs. Clearing here
+        // made every thumbnail state update cancel the in-flight render.
       }
 
       if (!el) {
@@ -570,7 +599,13 @@ export function usePdfThumbnails({
         pdfDocRef.current = doc;
         setIsLibraryLoading(false);
 
-        if (typeof IntersectionObserver === 'undefined') {
+        // Small documents fit the conservative 80-image cache, so render every
+        // registered card immediately instead of waiting for an observer callback.
+        // Large documents keep strict IntersectionObserver-driven lazy rendering.
+        const shouldRenderAllRegisteredPages =
+          typeof IntersectionObserver === 'undefined' ||
+          pageCount <= PROCESSING_LIMITS.organizeThumbnailLazyThreshold;
+        if (shouldRenderAllRegisteredPages) {
           for (const pageNum of elementByPageRef.current.keys()) {
             visiblePagesRef.current.add(pageNum);
           }

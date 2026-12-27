@@ -11,7 +11,12 @@ import {
 } from 'pdf-lib';
 import {PROCESSING_LIMITS} from '../../../../config/processingLimits';
 import {buildOutputFileName} from '../../../../services/file/downloadManager';
+import {EN_COMMON_DICTIONARY} from '../../../../locales/en/common';
 import type {CompressionMode} from '../../compress/compressHelpers';
+import {
+  readJpegDimensions,
+  readJpegExifOrientation,
+} from '../../utils/jpegInfo';
 import {createProcessingError, mapPdfLibError} from '../errorTaxonomy';
 import type {
   PdfEngine,
@@ -82,6 +87,7 @@ export interface RasterizedPageInput {
   jpegBytes: Uint8Array | ArrayBuffer;
   widthPt: number;
   heightPt: number;
+  downscaledByPixelCap?: boolean;
 }
 
 export interface CompressEngineDeps {
@@ -279,6 +285,39 @@ export function collectPageResourcesList(
   return result;
 }
 
+/**
+ * Ground-truth check against the encoded JPEG SOF dimensions: allow identical
+ * size or an aspect-ratio-preserving downscale, but reject swapped/inconsistent
+ * dimensions produced by orientation-aware decoding.
+ */
+function isAspectPreservingDownscaleOrSame(
+  source: {width: number; height: number},
+  width: number,
+  height: number
+): boolean {
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width < 1 ||
+    height < 1
+  ) {
+    return false;
+  }
+  if (width === source.width && height === source.height) {
+    return true;
+  }
+  if (width > source.width || height > source.height) {
+    return false;
+  }
+  const scaleW = width / source.width;
+  const scaleH = height / source.height;
+  const tolerance = Math.max(
+    0.01,
+    1 / Math.min(source.width, source.height)
+  );
+  return Math.abs(scaleW - scaleH) <= tolerance;
+}
+
 export function defaultOffscreenImageRecompressorFactory(): ImageRecompressor | null {
   if (
     typeof createImageBitmap !== 'function' ||
@@ -290,15 +329,35 @@ export function defaultOffscreenImageRecompressorFactory(): ImageRecompressor | 
 
   return {
     async recompress(req: ImageRecompressRequest) {
+      // Safest default: never decode/re-encode an image with EXIF Orientation != 1.
+      // PDF viewers ignore EXIF Orientation, so browsers that auto-rotate on decode
+      // would change how the image appears inside the PDF.
+      const sourceOrientation = readJpegExifOrientation(req.bytes);
+      if (sourceOrientation !== null && sourceOrientation !== 1) {
+        return null;
+      }
+      const sourceDimensions = readJpegDimensions(req.bytes);
       const byteCopy = new Uint8Array(req.bytes.byteLength);
       byteCopy.set(req.bytes);
       const sourceBlob = new Blob([byteCopy.buffer], {type: 'image/jpeg'});
-      const bitmap = await createImageBitmap(sourceBlob);
+      // Ask the browser not to apply EXIF orientation during decode.
+      // colorSpaceConversion is intentionally left at its browser default.
+      // Browser support for imageOrientation: 'none' is not assumed here; the
+      // engine's ground-truth SOF dimension check is the backstop.
+      const bitmap = await createImageBitmap(sourceBlob, {
+        imageOrientation: 'none',
+      });
       const canvas = new OffscreenCanvas(1, 1);
 
       try {
         const srcW = Math.max(1, bitmap.width || req.sourceWidth);
         const srcH = Math.max(1, bitmap.height || req.sourceHeight);
+        if (
+          sourceDimensions &&
+          (srcW !== sourceDimensions.width || srcH !== sourceDimensions.height)
+        ) {
+          return null;
+        }
         const largestDim = Math.max(srcW, srcH);
         const scale =
           largestDim > req.maxDimension ? req.maxDimension / largestDim : 1;
@@ -428,6 +487,7 @@ function validateAndParseOptions(options: Record<string, unknown>): {
     jpegBytes: Uint8Array;
     widthPt: number;
     heightPt: number;
+    downscaledByPixelCap: boolean;
   }>;
 } {
   const mode = options.mode;
@@ -494,7 +554,12 @@ function validateAndParseOptions(options: Record<string, unknown>): {
   }
 
   let rasterizedPages:
-    | Array<{jpegBytes: Uint8Array; widthPt: number; heightPt: number}>
+    | Array<{
+        jpegBytes: Uint8Array;
+        widthPt: number;
+        heightPt: number;
+        downscaledByPixelCap: boolean;
+      }>
     | undefined;
 
   if (mode === 'pages-as-images') {
@@ -552,6 +617,7 @@ function validateAndParseOptions(options: Record<string, unknown>): {
         jpegBytes: bytes,
         widthPt: candidate.widthPt,
         heightPt: candidate.heightPt,
+        downscaledByPixelCap: Boolean(candidate.downscaledByPixelCap),
       };
     });
   }
@@ -613,6 +679,7 @@ export function createPdfCompressEngine(
       let outBytes: Uint8Array;
       let recompressedImagesCount = 0;
       let skippedImagesCount = 0;
+      let appearanceSkippedCount = 0;
       let strippedMetadataApplied = false;
 
       if (parsedOptions.mode === 'structure') {
@@ -671,6 +738,24 @@ export function createPdfCompressEngine(
           const eligibility = inspectImageXObjectEligibility(target.stream, doc);
           if (!eligibility.eligible) {
             skippedImagesCount += 1;
+            appearanceSkippedCount += 1;
+            continue;
+          }
+
+          // Safest policy: skip images with a non-default EXIF Orientation tag,
+          // and skip images whose encoded SOF dimensions cannot be read. PDF
+          // viewers ignore EXIF Orientation, so a browser that rotates on decode
+          // would otherwise change the image inside the PDF.
+          const sourceDimensions = readJpegDimensions(eligibility.rawBytes);
+          const sourceOrientation = readJpegExifOrientation(
+            eligibility.rawBytes
+          );
+          if (
+            !sourceDimensions ||
+            (sourceOrientation !== null && sourceOrientation !== 1)
+          ) {
+            skippedImagesCount += 1;
+            appearanceSkippedCount += 1;
             continue;
           }
 
@@ -698,6 +783,31 @@ export function createPdfCompressEngine(
           throwIfAborted(ctx.signal);
           if (!recompressed || recompressed.bytes.byteLength === 0) {
             skippedImagesCount += 1;
+            appearanceSkippedCount += 1;
+            continue;
+          }
+
+          // Ground-truth check: re-encoded dimensions must match the output JPEG
+          // SOF and stay consistent with the original SOF dimensions (allowing an
+          // aspect-ratio-preserving downscale, never a rotation). The re-encoded
+          // JPEG must not carry an EXIF orientation that disagrees with its pixels.
+          const reencodedDimensions = readJpegDimensions(recompressed.bytes);
+          const reencodedOrientation = readJpegExifOrientation(
+            recompressed.bytes
+          );
+          if (
+            !reencodedDimensions ||
+            reencodedDimensions.width !== recompressed.width ||
+            reencodedDimensions.height !== recompressed.height ||
+            !isAspectPreservingDownscaleOrSame(
+              sourceDimensions,
+              recompressed.width,
+              recompressed.height
+            ) ||
+            (reencodedOrientation !== null && reencodedOrientation !== 1)
+          ) {
+            skippedImagesCount += 1;
+            appearanceSkippedCount += 1;
             continue;
           }
 
@@ -723,6 +833,7 @@ export function createPdfCompressEngine(
           }
           if (!nextColorSpace) {
             skippedImagesCount += 1;
+            appearanceSkippedCount += 1;
             continue;
           }
 
@@ -751,6 +862,15 @@ export function createPdfCompressEngine(
           }
 
           recompressedImagesCount += 1;
+        }
+
+        if (appearanceSkippedCount > 0 && skippedImagesCount > 0) {
+          warnings.push(
+            EN_COMMON_DICTIONARY.processing.compressImagesLeftUnchangedNotice.replace(
+              '{count}',
+              String(skippedImagesCount)
+            )
+          );
         }
 
         if (parsedOptions.stripMetadata) {
@@ -850,6 +970,13 @@ export function createPdfCompressEngine(
         warnings.push(
           'Pages were converted into flat JPEG images: selectable text, search, hyperlinks, bookmarks, and form fields were removed in the output PDF.'
         );
+        if (
+          parsedOptions.rasterizedPages?.some((page) => page.downscaledByPixelCap)
+        ) {
+          warnings.push(
+            EN_COMMON_DICTIONARY.processing.compressMode3PixelCapNotice
+          );
+        }
       }
 
       ctx.onProgress({

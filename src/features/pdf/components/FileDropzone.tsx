@@ -2,7 +2,10 @@ import React, {useEffect, useId, useRef, useState} from 'react';
 import {CheckCircle2, FileText, Trash2, Upload} from 'lucide-react';
 import {Alert, Badge, Button, IconButton} from '../../../components/ui';
 import {cn} from '../../../lib/cn';
-import {formatBytes, validateSelectedFiles} from '../../../services/file/fileValidation';
+import {
+  formatBytes,
+  validateSelectedFilesWithPdfSignature,
+} from '../../../services/file/fileValidation';
 import {useTranslation} from '../../../services/localization/i18nService';
 import type {
   FileValidationError,
@@ -45,6 +48,7 @@ export function FileDropzone({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const errorAlertRef = useRef<HTMLDivElement>(null);
   const shouldFocusErrorRef = useRef(false);
+  const validationGenerationRef = useRef(0);
 
   const [internalFiles, setInternalFiles] = useState<ManagedFileItem[]>([]);
   const [errors, setErrors] = useState<FileValidationError[]>(initialErrors);
@@ -81,16 +85,26 @@ export function FileDropzone({
     onFilesChange?.(nextFiles);
   };
 
-  const handleIncomingFiles = (incoming: FileList | null) => {
+  const handleIncomingFiles = async (incoming: FileList | null) => {
     if (disabled || !incoming || incoming.length === 0) {
       return;
     }
 
+    const generation = ++validationGenerationRef.current;
+    const incomingFiles = Array.from(incoming);
     // For single-file live tools, replace the current selection seamlessly when user picks a new file
     const baseFiles =
       !validationRule.allowMultiple && isLiveTool ? [] : files;
 
-    const result = validateSelectedFiles(incoming, validationRule, baseFiles);
+    const result = await validateSelectedFilesWithPdfSignature(
+      incomingFiles,
+      validationRule,
+      baseFiles
+    );
+    if (generation !== validationGenerationRef.current) {
+      return;
+    }
+
     const updatedFiles = [...baseFiles, ...result.acceptedFiles];
 
     shouldFocusErrorRef.current = result.errors.length > 0;
@@ -99,7 +113,7 @@ export function FileDropzone({
   };
 
   const handleFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    handleIncomingFiles(event.target.files);
+    void handleIncomingFiles(event.target.files);
     event.target.value = '';
   };
 
@@ -122,17 +136,19 @@ export function FileDropzone({
     event.stopPropagation();
     setIsDragging(false);
     if (!disabled) {
-      handleIncomingFiles(event.dataTransfer.files);
+      void handleIncomingFiles(event.dataTransfer.files);
     }
   };
 
   const handleRemoveFile = (fileId: string) => {
+    validationGenerationRef.current += 1;
     const updated = files.filter((item) => item.id !== fileId);
     setErrors([]);
     updateFiles(updated);
   };
 
   const handleClearAll = () => {
+    validationGenerationRef.current += 1;
     setErrors([]);
     updateFiles([]);
   };

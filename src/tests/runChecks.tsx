@@ -45,6 +45,7 @@ import {
   searchTools,
 } from '../config/toolsRegistry';
 import {ErrorPanel} from '../features/pdf/components/ErrorPanel';
+import {FileDropzone} from '../features/pdf/components/FileDropzone';
 import {ProcessingPanel} from '../features/pdf/components/ProcessingPanel';
 import {ResultPanel} from '../features/pdf/components/ResultPanel';
 import {ToolWorkspace} from '../features/pdf/components/ToolWorkspace';
@@ -55,6 +56,7 @@ import {
   createProcessingJob,
   jobReducer,
   mapPdfLibError,
+  type PdfEngine,
   type ProcessingErrorCode,
 } from '../features/pdf/engine';
 import {getToolRichContent} from '../config/toolPageContent';
@@ -95,6 +97,11 @@ import {
   OrganizeGridSection,
   OrganizerWorkspace,
 } from '../features/pdf/organize/OrganizerWorkspace';
+import {selectNextThumbnailPage} from '../features/pdf/organize/thumbnailScheduler';
+import {
+  readJpegDimensions,
+  readJpegExifOrientation,
+} from '../features/pdf/utils/jpegInfo';
 import {pdfProcessingService} from '../features/pdf/services/PdfProcessingService';
 import {
   chunkPagesBySize,
@@ -127,6 +134,7 @@ import {
   sanitizeFileName,
   sniffFileSignature,
   validateSelectedFiles,
+  validateSelectedFilesWithPdfSignature,
 } from '../services/file/fileValidation';
 import {LocaleProvider} from '../services/localization/i18nService';
 import {
@@ -135,6 +143,7 @@ import {
   generateSitemapEntries,
   resolveBaseOrigin,
 } from '../services/seo/seoService';
+import {buildFaqPageStructuredData} from '../services/seo/structuredData';
 
 const BANNED_CLAIMS = [
   'million',
@@ -213,6 +222,179 @@ function makeDeterministicRgbJpeg(
   ]);
 }
 
+function makeExifApp1Segment(
+  orientation: number,
+  littleEndian = true
+): Uint8Array {
+  const tiff = new Uint8Array(8 + 2 + 12 + 4);
+  const writeU16 = (at: number, value: number) => {
+    if (littleEndian) {
+      tiff[at] = value & 0xff;
+      tiff[at + 1] = (value >> 8) & 0xff;
+    } else {
+      tiff[at] = (value >> 8) & 0xff;
+      tiff[at + 1] = value & 0xff;
+    }
+  };
+  const writeU32 = (at: number, value: number) => {
+    if (littleEndian) {
+      tiff[at] = value & 0xff;
+      tiff[at + 1] = (value >> 8) & 0xff;
+      tiff[at + 2] = (value >> 16) & 0xff;
+      tiff[at + 3] = (value >> 24) & 0xff;
+    } else {
+      tiff[at] = (value >>> 24) & 0xff;
+      tiff[at + 1] = (value >>> 16) & 0xff;
+      tiff[at + 2] = (value >>> 8) & 0xff;
+      tiff[at + 3] = value & 0xff;
+    }
+  };
+  if (littleEndian) {
+    tiff[0] = 0x49;
+    tiff[1] = 0x49;
+  } else {
+    tiff[0] = 0x4d;
+    tiff[1] = 0x4d;
+  }
+  writeU16(2, 0x002a);
+  writeU32(4, 8); // IFD0 offset
+  writeU16(8, 1); // 1 IFD0 entry
+  writeU16(10, 0x0112); // Orientation tag
+  writeU16(12, 3); // SHORT
+  writeU32(14, 1); // count 1
+  writeU16(18, orientation);
+  writeU32(24, 0); // next IFD offset
+  const payload = new Uint8Array(6 + tiff.byteLength);
+  payload.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 0); // "Exif\0\0"
+  payload.set(tiff, 6);
+  return Uint8Array.from([
+    0xff,
+    0xe1,
+    ((payload.byteLength + 2) >> 8) & 0xff,
+    (payload.byteLength + 2) & 0xff,
+    ...payload,
+  ]);
+}
+
+function makeJpegWithExif(
+  options: {
+    width?: number;
+    height?: number;
+    orientation?: number | null;
+    littleEndian?: boolean;
+    exifMode?: 'valid' | 'truncated' | 'garbage' | 'extra-apps';
+    paddingBytes?: number;
+  } = {}
+): Uint8Array {
+  const {
+    width = 900,
+    height = 700,
+    orientation = null,
+    littleEndian = true,
+    exifMode = 'valid',
+    paddingBytes = 0,
+  } = options;
+  const parts: number[] = [
+    0xff,
+    0xd8, // SOI
+    0xff,
+    0xe0,
+    0x00,
+    0x10,
+    0x4a,
+    0x46,
+    0x49,
+    0x46,
+    0x00,
+    0x01,
+    0x01,
+    0x01,
+    0x00,
+    0x48,
+    0x00,
+    0x48,
+    0x00,
+    0x00, // APP0 JFIF
+  ];
+
+  if (exifMode === 'extra-apps') {
+    // Non-Exif APP1 and ICC APP2 before the real Exif APP1.
+    parts.push(0xff, 0xe1, 0x00, 0x06, 0x58, 0x4d, 0x00, 0x00);
+    parts.push(0xff, 0xe2, 0x00, 0x04, 0x00, 0x00);
+  }
+
+  if (orientation !== null) {
+    if (exifMode === 'truncated' || exifMode === 'garbage') {
+      const garbage = Uint8Array.from([
+        0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49, 0x00, 0x2a, 0xff,
+        0xff, 0xff, 0xff,
+      ]);
+      const payload =
+        exifMode === 'truncated' ? garbage.slice(0, 8) : garbage;
+      parts.push(
+        0xff,
+        0xe1,
+        ((payload.byteLength + 2) >> 8) & 0xff,
+        (payload.byteLength + 2) & 0xff,
+        ...payload
+      );
+    } else {
+      parts.push(...makeExifApp1Segment(orientation, littleEndian));
+    }
+  }
+
+  if (paddingBytes > 0) {
+    parts.push(
+      0xff,
+      0xfe,
+      ((paddingBytes + 2) >> 8) & 0xff,
+      (paddingBytes + 2) & 0xff,
+      ...Array<number>(paddingBytes).fill(0x41)
+    );
+  }
+
+  parts.push(
+    0xff,
+    0xc0,
+    0x00,
+    0x11,
+    0x08,
+    (height >> 8) & 0xff,
+    height & 0xff,
+    (width >> 8) & 0xff,
+    width & 0xff,
+    0x03,
+    0x01,
+    0x11,
+    0x00,
+    0x02,
+    0x11,
+    0x00,
+    0x03,
+    0x11,
+    0x00,
+    0xff,
+    0xda,
+    0x00,
+    0x0c,
+    0x03,
+    0x01,
+    0x00,
+    0x02,
+    0x00,
+    0x03,
+    0x00,
+    0x00,
+    0x3f,
+    0x00,
+    0xbf,
+    0x00,
+    0xff,
+    0xd9
+  );
+  return Uint8Array.from(parts);
+}
+
 // Minimal valid PDF 1.4 containing /Encrypt dictionary and garbled /Info strings
 // (pdf-lib cannot create encrypted PDFs directly, so we embed this deterministic base64 fixture).
 const ENCRYPTED_PDF_FIXTURE_BASE64 =
@@ -227,6 +409,41 @@ function assertNoBannedPhrases(sourceLabel: string, text: string) {
       `${sourceLabel} must not contain banned phrase "${phrase}"`
     );
   }
+}
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/gi, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ');
+}
+
+function visibleTextFromHtml(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractSeoTitle(html: string): string {
+  const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return match ? decodeHtmlEntities(match[1]).trim() : '';
+}
+
+function extractMetaDescription(html: string): string {
+  const match =
+    html.match(/<meta[^>]+name="description"[^>]+content="([^"]*)"[^>]*>/i) ??
+    html.match(/<meta[^>]+content="([^"]*)"[^>]+name="description"[^>]*>/i);
+  return match ? decodeHtmlEntities(match[1]).trim() : '';
 }
 
 async function createMarkedPdf(
@@ -1123,6 +1340,148 @@ async function run() {
     assert.deepEqual(reorderedStep.nextPagesToRender, [5, 4]);
   }
 
+  // 11g2c. ORGANIZE thumbnail scheduler pure unit tests (3, 10, 60, 500 pages)
+  {
+    const pageSet = (...pages: number[]) => new Set<number>(pages);
+    const rangeSet = (start: number, end: number) => {
+      const result = new Set<number>();
+      for (let page = start; page <= end; page += 1) {
+        result.add(page);
+      }
+      return result;
+    };
+    const capsFor = (
+      pageCount: number,
+      overrides: {
+        lazyPageThreshold?: number;
+        hardPageCap?: number;
+        maxConcurrentRenders?: number;
+      } = {}
+    ) => ({
+      pageCount,
+      lazyPageThreshold: PROCESSING_LIMITS.organizeThumbnailLazyThreshold,
+      hardPageCap: PROCESSING_LIMITS.organizeThumbnailHardCap,
+      maxConcurrentRenders: 1,
+      ...overrides,
+    });
+
+    // 3 pages: all cards are visible and no render is cached or in flight.
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 3),
+        cachedPages: pageSet(),
+        inFlightPages: pageSet(),
+        caps: capsFor(3),
+      }),
+      1
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 3),
+        cachedPages: pageSet(),
+        inFlightPages: pageSet(1),
+        caps: capsFor(3, {maxConcurrentRenders: 2}),
+      }),
+      2
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 3),
+        cachedPages: pageSet(1, 2),
+        inFlightPages: pageSet(),
+        caps: capsFor(3),
+      }),
+      3
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 3),
+        cachedPages: rangeSet(1, 3),
+        inFlightPages: pageSet(),
+        caps: capsFor(3),
+      }),
+      null
+    );
+
+    // 10 pages: cached and in-flight pages are skipped; the concurrent cap is honored.
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 10),
+        cachedPages: pageSet(1, 2),
+        inFlightPages: pageSet(3),
+        caps: capsFor(10, {maxConcurrentRenders: 2}),
+      }),
+      4
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 10),
+        cachedPages: pageSet(1, 2),
+        inFlightPages: pageSet(3),
+        caps: capsFor(10, {maxConcurrentRenders: 1}),
+      }),
+      null
+    );
+
+    // 60 pages: only observer-visible pages are candidates.
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(40, 45),
+        cachedPages: pageSet(40, 41),
+        inFlightPages: pageSet(42),
+        caps: capsFor(60, {maxConcurrentRenders: 3}),
+      }),
+      43
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(40, 45),
+        cachedPages: rangeSet(40, 45),
+        inFlightPages: pageSet(),
+        caps: capsFor(60),
+      }),
+      null
+    );
+
+    // 500 pages: large-document mode keeps a single live render and respects the hard cap.
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(251, 260),
+        cachedPages: rangeSet(251, 255),
+        inFlightPages: pageSet(),
+        caps: capsFor(500, {maxConcurrentRenders: 4}),
+      }),
+      256
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(251, 260),
+        cachedPages: rangeSet(251, 255),
+        inFlightPages: pageSet(256),
+        caps: capsFor(500, {maxConcurrentRenders: 4}),
+      }),
+      null
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: pageSet(),
+        cachedPages: pageSet(),
+        inFlightPages: pageSet(),
+        caps: capsFor(500),
+      }),
+      null
+    );
+    assert.equal(
+      selectNextThumbnailPage({
+        visiblePages: rangeSet(1, 1200),
+        cachedPages: pageSet(),
+        inFlightPages: pageSet(),
+        caps: capsFor(1200),
+      }),
+      null
+    );
+  }
+
   // 11g3. ORGANIZE PDF Engine real-PDF verification suite
   {
     const orgSourceBuf = await createMarkedPdf([301, 302, 303, 304]);
@@ -1765,11 +2124,15 @@ async function run() {
                 height: 480,
               };
             }
-            const smallerJpg = makeDeterministicRgbJpeg(400, 300, 80);
+            // Aspect-ratio-preserving half-size downscale (matches the SOF
+            // ground-truth check in the engine).
+            const targetW = Math.floor(req.sourceWidth / 2);
+            const targetH = Math.floor(req.sourceHeight / 2);
+            const smallerJpg = makeDeterministicRgbJpeg(targetW, targetH, 80);
             return {
               bytes: smallerJpg,
-              width: 400,
-              height: 300,
+              width: targetW,
+              height: targetH,
             };
           },
         }),
@@ -1918,6 +2281,382 @@ async function run() {
         ),
       (err: {code?: string}) => err?.code === 'CANCELLED'
     );
+  }
+
+  // 11g5. BUG-1: EXIF Orientation defense in depth (real JPEG bytes)
+  {
+    const unchangedNotice =
+      EN_COMMON_DICTIONARY.processing.compressImagesLeftUnchangedNotice;
+    const pixelCapNotice =
+      EN_COMMON_DICTIONARY.processing.compressMode3PixelCapNotice;
+    assertNoBannedPhrases('compressImagesLeftUnchangedNotice', unchangedNotice);
+    assertNoBannedPhrases('compressMode3PixelCapNotice', pixelCapNotice);
+
+    // Real-bytes SOF + EXIF Orientation parser vectors (little & big endian,
+    // orientations 1/3/6/8, multiple APP markers, truncated/garbage EXIF, no EXIF).
+    const parserVectors: Array<{
+      label: string;
+      bytes: Uint8Array;
+      dims: {width: number; height: number} | null;
+      orientation: number | null;
+    }> = [
+      {
+        label: 'orientation 1 LE',
+        bytes: makeJpegWithExif({orientation: 1}),
+        dims: {width: 900, height: 700},
+        orientation: 1,
+      },
+      {
+        label: 'orientation 3 BE',
+        bytes: makeJpegWithExif({orientation: 3, littleEndian: false}),
+        dims: {width: 900, height: 700},
+        orientation: 3,
+      },
+      {
+        label: 'orientation 6 LE',
+        bytes: makeJpegWithExif({orientation: 6}),
+        dims: {width: 900, height: 700},
+        orientation: 6,
+      },
+      {
+        label: 'orientation 8 BE + extra APP markers + COM padding',
+        bytes: makeJpegWithExif({
+          orientation: 8,
+          littleEndian: false,
+          exifMode: 'extra-apps',
+          paddingBytes: 12,
+        }),
+        dims: {width: 900, height: 700},
+        orientation: 8,
+      },
+      {
+        label: 'truncated EXIF',
+        bytes: makeJpegWithExif({orientation: 6, exifMode: 'truncated'}),
+        dims: {width: 900, height: 700},
+        orientation: null,
+      },
+      {
+        label: 'garbage EXIF',
+        bytes: makeJpegWithExif({orientation: 6, exifMode: 'garbage'}),
+        dims: {width: 900, height: 700},
+        orientation: null,
+      },
+      {
+        label: 'no EXIF',
+        bytes: makeJpegWithExif(),
+        dims: {width: 900, height: 700},
+        orientation: null,
+      },
+      {
+        label: 'orientation 6 with swapped SOF dimensions',
+        bytes: makeJpegWithExif({width: 700, height: 900, orientation: 6}),
+        dims: {width: 700, height: 900},
+        orientation: 6,
+      },
+    ];
+    for (const vector of parserVectors) {
+      assert.deepEqual(
+        readJpegDimensions(vector.bytes),
+        vector.dims,
+        `SOF dimensions for ${vector.label}`
+      );
+      assert.equal(
+        readJpegExifOrientation(vector.bytes),
+        vector.orientation,
+        `EXIF orientation for ${vector.label}`
+      );
+    }
+    // Truncated or random garbage never throws or invents dimensions/orientation.
+    assert.equal(
+      readJpegExifOrientation(
+        Uint8Array.from([0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff])
+      ),
+      null
+    );
+    assert.equal(
+      readJpegDimensions(Uint8Array.from([0xff, 0xd8, 0xff, 0xc0, 0x00])),
+      null
+    );
+    const junkBytes = Uint8Array.from(
+      Array.from({length: 64}, (_, i) => (i * 37 + 11) & 0xff)
+    );
+    assert.equal(readJpegExifOrientation(junkBytes), null);
+    assert.equal(readJpegDimensions(junkBytes), null);
+
+    async function makeSingleImagePdf(jpegBytes: Uint8Array): Promise<{
+      pdfBytes: Uint8Array;
+      imageRef: PDFRef;
+    }> {
+      const doc = await PDFDocument.create();
+      const embedded = await doc.embedJpg(jpegBytes);
+      await embedded.embed();
+      const page = doc.addPage([400, 500]);
+      page.drawImage(embedded, {x: 10, y: 10, width: 100, height: 80});
+      const stream = doc.context.lookup(embedded.ref) as PDFRawStream;
+      assert.deepEqual(
+        Array.from(stream.getContents()),
+        Array.from(jpegBytes),
+        'embedded XObject preserves exact JPEG bytes'
+      );
+      return {
+        pdfBytes: await doc.save({useObjectStreams: false}),
+        imageRef: embedded.ref,
+      };
+    }
+
+    function makeInput(pdfBytes: Uint8Array) {
+      return [
+        {
+          name: 'exif.pdf',
+          mimeType: 'application/pdf',
+          size: pdfBytes.byteLength,
+          bytes: pdfBytes.slice().buffer,
+        },
+      ];
+    }
+
+    const runOpts = {onProgress: () => {}, signal: new AbortController().signal};
+    const exif6Jpeg = makeJpegWithExif({orientation: 6});
+    const {pdfBytes: exif6Pdf, imageRef: exif6Ref} =
+      await makeSingleImagePdf(exif6Jpeg);
+
+    // Case 1: EXIF Orientation=6 (900x700 SOF), fake recompressor simulates the
+    // reported bug by returning 700x900 swapped pixels with large savings.
+    // Safest policy: skip before calling the recompressor; output must reload
+    // with page count, image dimensions, and image bytes unchanged.
+    const swappedCalls: number[] = [];
+    const skipExifEngine = createPdfCompressEngine({
+      imageRecompressorFactory: () => ({
+        async recompress(req) {
+          swappedCalls.push(req.sourceWidth);
+          const swapped = makeJpegWithExif({
+            width: 700,
+            height: 900,
+            paddingBytes: 300,
+          });
+          return {bytes: swapped, width: 700, height: 900};
+        },
+      }),
+    });
+    const exif6Res = await skipExifEngine.run(
+      makeInput(exif6Pdf),
+      {mode: 'images', stripMetadata: false},
+      runOpts
+    );
+    assert.equal(swappedCalls.length, 0);
+    assert.equal(exif6Res.stats.recompressedImagesCount, 0);
+    assert.equal(exif6Res.stats.skippedImagesCount, 1);
+    assert.ok(
+      exif6Res.warnings.includes(
+        unchangedNotice.replace('{count}', '1')
+      ),
+      'plain-language left-unchanged notice is present'
+    );
+    assert.equal(exif6Res.outputs.length, 1);
+    const reloadedExif6 = await PDFDocument.load(exif6Res.outputs[0].bytes);
+    assert.equal(reloadedExif6.getPageCount(), 1);
+    const unchangedExif6Stream = reloadedExif6.context.lookup(
+      exif6Ref
+    ) as PDFRawStream;
+    assert.equal(
+      (
+        unchangedExif6Stream.dict.get(PDFName.of('Width')) as PDFNumber
+      ).asNumber(),
+      900
+    );
+    assert.equal(
+      (
+        unchangedExif6Stream.dict.get(PDFName.of('Height')) as PDFNumber
+      ).asNumber(),
+      700
+    );
+    assert.deepEqual(
+      Array.from(unchangedExif6Stream.getContents()),
+      Array.from(exif6Jpeg),
+      'orientation=6 image bytes are untouched'
+    );
+
+    // Case 2: no EXIF (orientation absent), fake recompressor returns swapped
+    // 700x900 dimensions with big savings -> ground-truth SOF check rejects it.
+    const noExifJpeg = makeJpegWithExif();
+    const {pdfBytes: noExifPdf, imageRef: noExifRef} =
+      await makeSingleImagePdf(noExifJpeg);
+    const groundTruthCalls: number[] = [];
+    const swappedDimEngine = createPdfCompressEngine({
+      imageRecompressorFactory: () => ({
+        async recompress(req) {
+          groundTruthCalls.push(req.sourceWidth);
+          const swapped = makeJpegWithExif({
+            width: 700,
+            height: 900,
+            paddingBytes: 300,
+          });
+          return {bytes: swapped, width: 700, height: 900};
+        },
+      }),
+    });
+    const swappedRes = await swappedDimEngine.run(
+      makeInput(noExifPdf),
+      {mode: 'images', stripMetadata: false},
+      runOpts
+    );
+    assert.equal(groundTruthCalls.length, 1);
+    assert.equal(swappedRes.stats.recompressedImagesCount, 0);
+    assert.equal(swappedRes.stats.skippedImagesCount, 1);
+    assert.ok(
+      swappedRes.warnings.includes(unchangedNotice.replace('{count}', '1'))
+    );
+    const reloadedSwapped = await PDFDocument.load(swappedRes.outputs[0].bytes);
+    assert.equal(reloadedSwapped.getPageCount(), 1);
+    const keptStream = reloadedSwapped.context.lookup(
+      noExifRef
+    ) as PDFRawStream;
+    assert.equal(
+      (keptStream.dict.get(PDFName.of('Width')) as PDFNumber).asNumber(),
+      900
+    );
+    assert.equal(
+      (keptStream.dict.get(PDFName.of('Height')) as PDFNumber).asNumber(),
+      700
+    );
+    assert.deepEqual(Array.from(keptStream.getContents()), Array.from(noExifJpeg));
+
+    // Case 3: re-encoded output carries a conflicting EXIF orientation -> rejected.
+    const conflictingExifEngine = createPdfCompressEngine({
+      imageRecompressorFactory: () => ({
+        async recompress() {
+          const badOutput = makeJpegWithExif({
+            width: 900,
+            height: 700,
+            orientation: 6,
+            paddingBytes: 300,
+          });
+          return {bytes: badOutput, width: 900, height: 700};
+        },
+      }),
+    });
+    const conflictingRes = await conflictingExifEngine.run(
+      makeInput(noExifPdf),
+      {mode: 'images', stripMetadata: false},
+      runOpts
+    );
+    assert.equal(conflictingRes.stats.recompressedImagesCount, 0);
+    assert.equal(conflictingRes.stats.skippedImagesCount, 1);
+    assert.ok(
+      conflictingRes.warnings.includes(unchangedNotice.replace('{count}', '1'))
+    );
+    const reloadedConflicting = await PDFDocument.load(
+      conflictingRes.outputs[0].bytes
+    );
+    assert.equal(reloadedConflicting.getPageCount(), 1);
+    assert.deepEqual(
+      Array.from(
+        (
+          reloadedConflicting.context.lookup(noExifRef) as PDFRawStream
+        ).getContents()
+      ),
+      Array.from(noExifJpeg)
+    );
+
+    // Case 4: orientation=1 image with >= threshold savings is still recompressed.
+    const ori1Jpeg = makeJpegWithExif({orientation: 1, paddingBytes: 1200});
+    const {pdfBytes: ori1Pdf, imageRef: ori1Ref} =
+      await makeSingleImagePdf(ori1Jpeg);
+    let ori1Calls = 0;
+    const ori1Engine = createPdfCompressEngine({
+      imageRecompressorFactory: () => ({
+        async recompress(req) {
+          ori1Calls += 1;
+          assert.equal(req.sourceWidth, 900);
+          assert.equal(req.sourceHeight, 700);
+          // Aspect-ratio-preserving downscale with >= 10% savings.
+          const smaller = makeJpegWithExif({
+            width: 450,
+            height: 350,
+            orientation: 1,
+          });
+          return {bytes: smaller, width: 450, height: 350};
+        },
+      }),
+    });
+    const ori1Res = await ori1Engine.run(
+      makeInput(ori1Pdf),
+      {mode: 'images', stripMetadata: false},
+      runOpts
+    );
+    assert.equal(ori1Calls, 1);
+    assert.equal(ori1Res.stats.recompressedImagesCount, 1);
+    assert.equal(ori1Res.stats.skippedImagesCount, 0);
+    assert.equal(
+      ori1Res.warnings.some((w) => w.includes('images were left unchanged')),
+      false
+    );
+    const reloadedOri1 = await PDFDocument.load(ori1Res.outputs[0].bytes);
+    assert.equal(reloadedOri1.getPageCount(), 1);
+    const replacedOri1 = reloadedOri1.context.lookup(ori1Ref) as PDFRawStream;
+    assert.equal(
+      (replacedOri1.dict.get(PDFName.of('Width')) as PDFNumber).asNumber(),
+      450
+    );
+    assert.equal(
+      (replacedOri1.dict.get(PDFName.of('Height')) as PDFNumber).asNumber(),
+      350
+    );
+    assert.equal(readJpegExifOrientation(replacedOri1.getContents()), 1);
+
+    // Case 5: Mode 3 pixel-cap notice when a page was downscaled below requested DPI.
+    const rasterPdfBytes = await createMarkedPdf([300, 420]);
+    const paddedRasterPdf = new Uint8Array(rasterPdfBytes.byteLength + 6000);
+    paddedRasterPdf.set(new Uint8Array(rasterPdfBytes), 0);
+    const mode3CappedRes = await pdfCompressEngine.run(
+      makeInput(paddedRasterPdf),
+      {
+        mode: 'pages-as-images',
+        stripMetadata: true,
+        rasterizedPages: [
+          {
+            jpegBytes: makeDeterministicRgbJpeg(300, 500),
+            widthPt: 300,
+            heightPt: 500,
+            downscaledByPixelCap: true,
+          },
+          {
+            jpegBytes: makeDeterministicRgbJpeg(420, 500),
+            widthPt: 420,
+            heightPt: 500,
+            downscaledByPixelCap: false,
+          },
+        ],
+      },
+      runOpts
+    );
+    assert.ok(mode3CappedRes.warnings.includes(pixelCapNotice));
+    assert.ok(
+      mode3CappedRes.warnings.some((w) => w.includes('flat JPEG images'))
+    );
+    const mode3UncappedRes = await pdfCompressEngine.run(
+      makeInput(paddedRasterPdf),
+      {
+        mode: 'pages-as-images',
+        stripMetadata: true,
+        rasterizedPages: [
+          {
+            jpegBytes: makeDeterministicRgbJpeg(300, 500),
+            widthPt: 300,
+            heightPt: 500,
+            downscaledByPixelCap: false,
+          },
+          {
+            jpegBytes: makeDeterministicRgbJpeg(420, 500),
+            widthPt: 420,
+            heightPt: 500,
+            downscaledByPixelCap: false,
+          },
+        ],
+      },
+      runOpts
+    );
+    assert.equal(mode3UncappedRes.warnings.includes(pixelCapNotice), false);
   }
 
   // 11h. Mid-run cancellation via AbortSignal
@@ -2816,6 +3555,18 @@ async function run() {
     assert.equal(thumbErrorHtml.includes('<img '), false);
     assert.equal(thumbErrorHtml.toLowerCase().includes('exception'), false);
     assertNoBannedPhrases('SSR output (OrganizeGridSection thumb-error)', thumbErrorHtml);
+
+    assert.ok(
+      thumbErrorHtml.includes(
+        EN_COMMON_DICTIONARY.workspace.organize.previewUnavailableLabel
+      )
+    );
+    assert.ok(
+      thumbErrorHtml.includes('Page 1: Preview unavailable'),
+      'failed thumbnail placeholder needs an accessible page-specific label'
+    );
+    assert.ok(thumbErrorHtml.includes('role="status"'));
+    assertNoBannedPhrases('SSR output (OrganizeGridSection preview-failed)', thumbErrorHtml);
   }
 
   // 14c. Compress PDF SSR & banned-phrase checks (COMPRESS_COPY, rich content, CompressWorkspace, ResultPanel smaller & notSmaller)
@@ -2920,18 +3671,14 @@ async function run() {
     assertNoBannedPhrases('SSR output (ResultPanel notSmaller)', notSmallerHtml);
   }
 
+  const availableTools = getAllTools().filter((tool) => tool.status === 'available');
+  const availableToolSlugs = availableTools.map((tool) => tool.slug);
+
   const pageSnapshots: Array<{name: string; html: string}> = [
     {name: 'HomePage', html: homeMarkup},
     {name: 'ToolsPage', html: renderPage(<ToolsPage />, '/tools')},
     ...[
-      'merge-pdf',
-      'split-pdf',
-      'extract-pages',
-      'remove-pages',
-      'organize-pdf',
-      'compress-pdf',
-      'protect-pdf',
-      'unlock-pdf',
+      ...new Set([...availableToolSlugs, 'compress-pdf', 'protect-pdf', 'unlock-pdf']),
     ].map((slug) => ({
       name: `ToolLandingPage(${slug})`,
       html: renderToStaticMarkup(
@@ -2959,33 +3706,86 @@ async function run() {
     assertNoBannedPhrases(`SSR output (${snapshot.name})`, snapshot.html);
   }
 
-  // Verify live tool pages include non-thin documentation sections, visual advice limitation,
-  // and no Coming soon notice, while planned tool pages (including Security) stay clearly labeled Planned/Coming soon.
-  for (const liveSlug of [
-    'merge-pdf',
-    'split-pdf',
-    'extract-pages',
-    'remove-pages',
-    'organize-pdf',
-    'compress-pdf',
-  ]) {
-    const rich = getToolRichContent(liveSlug);
+  // Registry-wide SSR contract for EVERY available tool: one H1, full rich
+  // sections, >=3 accordion questions, unique SEO metadata, and >=1500 visible chars.
+  const renderedTitles: string[] = [];
+  const renderedDescriptions: string[] = [];
+  for (const tool of availableTools) {
+    const rich = getToolRichContent(tool.id);
+    assert.ok(rich, `${tool.slug} must define rich tool content`);
     assert.ok(
-      rich?.limitations.includes(EN_COMMON_DICTIONARY.processing.visualVerificationAdvice),
-      `${liveSlug} rich limitations missing visualVerificationAdvice`
+      rich.limitations.includes(EN_COMMON_DICTIONARY.processing.visualVerificationAdvice),
+      `${tool.slug} rich limitations missing visualVerificationAdvice`
     );
+    assert.ok(rich.faqs.length >= 3, `${tool.slug} must define at least 3 FAQs`);
+
+    const faqStructuredData = buildFaqPageStructuredData(rich.faqs);
+    assert.ok(faqStructuredData, `${tool.slug} must generate FAQPage JSON-LD`);
+    const faqQuestions = faqStructuredData.mainEntity as Array<{
+      name: string;
+      acceptedAnswer: {text: string};
+    }>;
+    assert.deepEqual(
+      faqQuestions.map((question) => question.name),
+      rich.faqs.map((faq) => faq.title),
+      `${tool.slug} FAQPage questions must come from the rendered accordion data`
+    );
+
     const snapshot = pageSnapshots.find(
-      (s) => s.name === `ToolLandingPage(${liveSlug})`
+      (s) => s.name === `ToolLandingPage(${tool.slug})`
     )!;
+    const html = snapshot.html;
     assert.equal(
-      snapshot.html.includes(EN_COMMON_DICTIONARY.toolLanding.foundationNoticeTitle),
-      false,
-      `${liveSlug} should not render planned notice`
+      (html.match(/<h1\b/gi) ?? []).length,
+      1,
+      `${tool.slug} must render exactly one H1`
     );
-    assert.ok(snapshot.html.includes('Browser Limits'));
-    assert.ok(snapshot.html.includes('25.0 MB'));
-    assert.ok(snapshot.html.includes(EN_COMMON_DICTIONARY.processing.visualVerificationAdvice));
+    assert.equal(
+      html.includes(EN_COMMON_DICTIONARY.toolLanding.foundationNoticeTitle),
+      false,
+      `${tool.slug} should not render planned notice`
+    );
+    assert.ok(html.includes('About ' + tool.name), `${tool.slug} missing overview section`);
+    assert.ok(html.includes('How to use ' + tool.name), `${tool.slug} missing steps section`);
+    assert.ok(html.includes('Browser Limits'), `${tool.slug} missing limitations section`);
+    assert.ok(html.includes('25.0 MB'), `${tool.slug} missing dynamic limit text`);
+    assert.ok(
+      html.includes(EN_COMMON_DICTIONARY.processing.visualVerificationAdvice),
+      `${tool.slug} missing visual advice limitation`
+    );
+
+    const faqButtonCount = (html.match(/<button[^>]*aria-expanded=/gi) ?? []).length;
+    assert.ok(
+      faqButtonCount >= 3,
+      `${tool.slug} rendered only ${faqButtonCount} FAQ questions`
+    );
+    for (const faq of rich.faqs) {
+      assert.ok(html.includes(faq.title), `${tool.slug} missing FAQ title "${faq.title}"`);
+    }
+
+    const visibleTextLength = visibleTextFromHtml(html).length;
+    assert.ok(
+      visibleTextLength >= 1500,
+      `${tool.slug} visible SSR text was only ${visibleTextLength} characters`
+    );
+
+    const title = extractSeoTitle(html);
+    const description = extractMetaDescription(html);
+    assert.equal(title, tool.seoTitle, `${tool.slug} title mismatch`);
+    assert.equal(description, tool.seoDescription, `${tool.slug} meta description mismatch`);
+    renderedTitles.push(title);
+    renderedDescriptions.push(description);
   }
+  assert.equal(
+    new Set(renderedTitles).size,
+    renderedTitles.length,
+    'available tool titles must be unique'
+  );
+  assert.equal(
+    new Set(renderedDescriptions).size,
+    renderedDescriptions.length,
+    'available tool meta descriptions must be unique'
+  );
   for (const plannedSlug of ['protect-pdf', 'unlock-pdf']) {
     const plannedSnapshot = pageSnapshots.find(
       (s) => s.name === `ToolLandingPage(${plannedSlug})`
@@ -3023,6 +3823,95 @@ async function run() {
   });
   assert.equal(validation.acceptedFiles.length, 1);
   assert.equal(validation.errors[0].code, 'INVALID_EXTENSION');
+
+  // 15b. Queue-time rejection for test.txt and fake.pdf across all available tools.
+  {
+    const invalidTextBytes = new TextEncoder().encode('This is not a PDF.');
+    const expectedExtensionMessage =
+      '"test.txt" has an unsupported file extension. Allowed: .pdf.';
+    const expectedHeaderMessage = EN_COMMON_DICTIONARY.processingErrors.notAPdf;
+    const enginesByToolId: Record<string, PdfEngine> = {
+      'merge-pdf': pdfMergeEngine,
+      'split-pdf': pdfSplitEngine,
+      'extract-pages': pdfExtractEngine,
+      'remove-pages': pdfRemoveEngine,
+      'organize-pdf': pdfOrganizeEngine,
+      'compress-pdf': pdfCompressEngine,
+    };
+
+    for (const tool of availableTools) {
+      const rule = {
+        allowedExtensions: tool.supportedInputFormats,
+        allowedMimeTypes: tool.supportedInputMimeTypes,
+        maxFileSizeBytes: tool.maxFileSizeBytes,
+        maxFilesCount: tool.maxFilesCount,
+        allowMultiple: tool.allowMultipleFiles,
+      };
+      const textFile = new File([invalidTextBytes], 'test.txt', {type: 'text/plain'});
+      const fakePdf = new File([invalidTextBytes], 'fake.pdf', {
+        type: 'application/pdf',
+      });
+
+      const textResult = await validateSelectedFilesWithPdfSignature(
+        [textFile],
+        rule
+      );
+      assert.equal(textResult.acceptedFiles.length, 0, `${tool.slug} accepted test.txt`);
+      assert.equal(textResult.errors[0]?.code, 'INVALID_EXTENSION');
+      assert.equal(textResult.errors[0]?.message, expectedExtensionMessage);
+
+      const fakeResult = await validateSelectedFilesWithPdfSignature(
+        [fakePdf],
+        rule
+      );
+      assert.equal(fakeResult.acceptedFiles.length, 0, `${tool.slug} accepted fake.pdf`);
+      assert.equal(fakeResult.errors[0]?.code, 'NOT_A_PDF');
+      assert.equal(fakeResult.errors[0]?.message, expectedHeaderMessage);
+
+      assert.equal(await sniffFileSignature(textFile), 'unknown');
+      assert.equal(await sniffFileSignature(fakePdf), 'unknown');
+
+      const makeEngineInput = (name: string) => ({
+        name,
+        mimeType: 'application/pdf',
+        size: invalidTextBytes.byteLength,
+        bytes: invalidTextBytes.slice().buffer as ArrayBuffer,
+      });
+      const firstInput = makeEngineInput('fake.pdf');
+      const engineInputs =
+        tool.id === 'merge-pdf'
+          ? [firstInput, makeEngineInput('fake-2.pdf')]
+          : [firstInput];
+      const engineOptions: Record<string, unknown> =
+        tool.id === 'organize-pdf'
+          ? {operations: [{sourcePageIndex: 0, rotationDelta: 0}]}
+          : tool.id === 'compress-pdf'
+            ? {mode: 'structure', stripMetadata: true}
+            : {};
+
+      await assert.rejects(
+        () =>
+          enginesByToolId[tool.id].run(
+            engineInputs,
+            engineOptions,
+            {onProgress: () => {}, signal: new AbortController().signal}
+          ),
+        (err: {code?: string; messageKey?: string; developerDetail?: string}) =>
+          err.code === 'NOT_A_PDF' &&
+          err.messageKey === 'notAPdf' &&
+          String(err.developerDetail).includes('[reason:header]'),
+        `${tool.slug} engine accepted the invalid bytes`
+      );
+
+      const dropzoneHtml = renderToStaticMarkup(
+        <LocaleProvider>
+          <FileDropzone toolName={tool.name} validationRule={rule} />
+        </LocaleProvider>
+      );
+      assert.ok(dropzoneHtml.includes('accept=".pdf,application/pdf"'));
+      assert.ok(dropzoneHtml.includes('.PDF'));
+    }
+  }
 
   // 16. FIX 4: SSR structural check for >= 44px touch-target utility classes
   const touchTargetHtml = renderToStaticMarkup(
