@@ -53,5 +53,17 @@ export function SeoHead({
     };
   }, [structuredData]);
 
+  // The Vite app is client-rendered, so the browser keeps the single title and
+  // description already present in index.html and maintained by syncDocumentSeo.
+  // Server-side render checks still need those values in the markup.
+  if (typeof window === 'undefined') {
+    return (
+      <>
+        <title>{title}</title>
+        <meta name="description" content={description} />
+      </>
+    );
+  }
+
   return null;
 }
